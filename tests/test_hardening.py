@@ -91,3 +91,24 @@ def test_too_many_files_fails_loud(tmp_path, monkeypatch):
         (tmp_path / "pkg" / f"f{i}.go").write_text("package p\n")
     with pytest.raises(SystemExit):
         va.expand(str(tmp_path), ["pkg"], "go")
+
+
+# ── credibility: never assert deterministic reachability the run didn't produce ───
+# For non-Go (or a failed deadcode run) no reachability analysis ran, yet the verify prompt used to
+# hardcode "REACHABILITY (deterministic): …reachable". Feeding the verifier — and by extension a
+# due-diligence report — a guarantee nothing backs is the one lie that reneges on the tool's own
+# "trustworthy enough to run unattended" promise. Lock in that the claim tracks whether it ran.
+def test_verify_prompt_no_fabricated_reachability_when_unverified(tmp_path, monkeypatch):
+    (tmp_path / "app.py").write_text("import os\n\ndef handler(req):\n    os.system(req)\n")
+    seen = {}
+    monkeypatch.setattr(va, "chat", lambda cli, model, sysp, user:
+                        seen.update(sys=sysp, user=user) or {"real": True, "severity": "high", "reason": "r"})
+    f = {"file": "app.py", "line": 4, "type": "cmd-injection", "attack": "x"}
+
+    va.verify_one(None, str(tmp_path), f, "m", lang="python", reach_verified=False)
+    assert "(deterministic)" not in seen["user"]              # no fabricated guarantee
+    assert "NOT statically verified" in seen["user"]           # honest instead
+    assert "(deterministically) to be reachable" not in seen["sys"]  # system prompt honest too
+
+    va.verify_one(None, str(tmp_path), f, "m", lang="go", reach_verified=True)
+    assert "REACHABILITY (deterministic)" in seen["user"]      # legitimate when deadcode ran

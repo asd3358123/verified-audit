@@ -41,6 +41,15 @@ VERIFY_SYS = ("You are a skeptical, adversarial security reviewer. The cited fun
               "carry UNTRUSTED/EXTERNAL input to it, and is the exploit mechanism technically correct? Most "
               "findings are not exploitable as stated — refute the weak ones. real=true only with a concrete "
               "external attacker path; when in doubt, real=false. Respond ONLY with a JSON object.")
+# Used when reachability was NOT statically established (non-Go, or `deadcode` failed). MUST NOT claim
+# deterministic reachability — that would be a fabricated assurance the report can't back up.
+VERIFY_SYS_NOREACH = ("You are a skeptical, adversarial security reviewer. Reachability was NOT statically "
+              "verified for this language/run — do NOT assume the cited function is reachable from a program "
+              "entry point; judge that yourself. Judge the SEMANTICS: is the claimed flaw real at that exact "
+              "line, does a reachable path actually carry UNTRUSTED/EXTERNAL input to it, and is the exploit "
+              "mechanism technically correct? Most findings are not exploitable as stated — refute the weak "
+              "ones. real=true only with a concrete external attacker path AND a plausible reachable path; "
+              "when in doubt, real=false. Respond ONLY with a JSON object.")
 
 
 # ── hardening: limits + untrusted-input handling ────────────────────────────────
@@ -389,7 +398,8 @@ def run_audit(cli: OpenAI, repo: str, files: list[str], model: str, nonce: str =
     return findings, failed, len(bs)
 
 
-def verify_one(cli: OpenAI, repo: str, f: dict, model: str, lang: str = "go", nonce: str = "") -> dict:
+def verify_one(cli: OpenAI, repo: str, f: dict, model: str, lang: str = "go", nonce: str = "",
+               reach_verified: bool = False) -> dict:
     line = _safe_int(f.get("line"))
     code = window(repo, f.get("file", ""), line)
     if not code.strip():
@@ -398,17 +408,28 @@ def verify_one(cli: OpenAI, repo: str, f: dict, model: str, lang: str = "go", no
         print(f"[warn] cannot locate {f.get('file')}:{f.get('line')} — reporting inconclusive", file=sys.stderr)
         return {**f, "verdict": {}}
     name = enclosing_func(repo, f.get("file", ""), line, lang)[0] or "?"
+    # Only assert deterministic reachability when `deadcode` actually ran (Go, and it succeeded). For
+    # non-Go — or a failed deadcode run — claiming "(deterministic) reachable" is a fabricated assurance:
+    # the report would background a reachability guarantee nothing produced. Tell the verifier the truth.
+    if reach_verified:
+        reach = (f"REACHABILITY (deterministic): {name}() is reachable from a program entry point.\n"
+                 f"{_fence(nonce, caller_context(repo, name))}\n\n")
+        sysp = VERIFY_SYS
+    else:
+        reach = (f"REACHABILITY: NOT statically verified — do NOT assume {name}() is reachable; judge it "
+                 f"yourself from the call sites below (a candidate list, not proof).\n"
+                 f"{_fence(nonce, caller_context(repo, name))}\n\n")
+        sysp = VERIFY_SYS_NOREACH
     user = (
         f"Claim: \"{f.get('type')} — {f.get('attack')}\" at {f.get('file')}:{f.get('line')}.\n\n"
         f"Cited code (line-numbered):\n{_fence(nonce, code)}\n\n"
-        f"REACHABILITY (deterministic): {name}() is reachable from a program entry point.\n"
-        f"{_fence(nonce, caller_context(repo, name))}\n\n"
+        f"{reach}"
         "Judge the SEMANTICS. real=true ONLY if: (a) the cited line literally contains the described flaw; "
         "(b) a reachable path carries UNTRUSTED/EXTERNAL input to it (not only trusted/internal); (c) the "
         "exploit mechanism is technically correct. When in doubt, real=false. "
         'Respond ONLY with JSON: {"real":<bool>,"severity":"low|medium|high|critical","reason":"<why>"}.'
     )
-    v = chat(cli, model, VERIFY_SYS + _injection_guard(nonce), user)
+    v = chat(cli, model, sysp + _injection_guard(nonce), user)
     return {**f, "verdict": v if isinstance(v, dict) else {}}
 
 
@@ -629,7 +650,8 @@ def main() -> int:
     print(f"[info] auto-refuted {len(auto_refuted)} dead-code finding(s); {len(to_verify)} to LLM verify", file=sys.stderr)
 
     with ThreadPoolExecutor(max_workers=a.concurrency) as ex:
-        verdicts = list(ex.map(lambda f: verify_one(cli, repo, f, a.verify_model, a.lang, nonce), to_verify))
+        verdicts = list(ex.map(lambda f: verify_one(cli, repo, f, a.verify_model, a.lang, nonce,
+                                                     dead is not None), to_verify))
 
     # verify failure / degraded verdict → inconclusive, NOT silently bucketed into refuted (would
     # be a false-negative: a real finding dropped because the verify API hiccupped) — see bucket_verdicts.
