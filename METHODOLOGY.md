@@ -19,7 +19,7 @@ Run **one** strong agent (high effort) over the target. Require **structured** f
 Every finding must survive **all** of these, or it does not ship:
 
 - **Deterministic check** (free, do it first): the cited `file:line` must exist and actually contain the claimed construct. If it doesn't, drop it — it's a hallucinated reference.
-- **Reachability** (deterministic where possible): if the enclosing function is provably unreachable, the finding is dead code — auto-refute it *without* spending an LLM call. Feed the *reachable* findings the reachability fact so the verifier judges semantics, not whether the code runs. (In Go, `deadcode` gives you a whole-program call graph; match by `(file, declaration-line)`, not function name, so a same-named reachable function in the same file isn't mistaken for the dead one.)
+- **Reachability** (deterministic where possible): if the enclosing function is provably unreachable, the finding is dead code — auto-refute it *without* spending an LLM call. Feed the *reachable* findings the reachability fact so the verifier judges semantics, not whether the code runs. (In Go, `deadcode` gives you a whole-program call graph; match by `(file, declaration-line)`, not function name, so a same-named reachable function in the same file isn't mistaken for the dead one.) Where reachability **can't** be established deterministically — most non-Go targets, or a call-graph pass that failed — do **not** assert it. A fabricated "reachable" fact is a guarantee the report can't back, and it corrodes exactly the trust this method exists to earn; instead tell the verifier reachability is unverified and have it judge reachability itself as part of the source→sink trace.
 - **Adversarial check**: an independent skeptic reads the cited code and tries to **refute** the finding. Default to not-a-bug when uncertain.
 - **Source, not just sink**: for injection/taint classes, a confirmed sink is provisional until you trace where the value comes from. If every caller passes a constant, it's a hardening note, not an exploitable bug.
 
@@ -43,7 +43,7 @@ The tool implements exactly this split: `--json-summary` writes the per-run coun
 
 ## 4. Report
 
-Output only the verified findings (each with `file:line`, the concrete attack, the verifier's reason). Then list the **refuted** findings and why — transparency is what makes the report trustworthy. Give **inconclusive** findings their own section so they aren't mistaken for cleared, and put an **⚠️ scan incomplete** banner at the top if any audit batch failed. End with one line of confidence: *"N findings, each verified deterministically + adversarially; M refuted; K inconclusive."*
+Output only the verified findings (each with `file:line`, the concrete attack, the verifier's reason). Then list the **refuted** findings and why — transparency is what makes the report trustworthy. Give **inconclusive** findings their own section so they aren't mistaken for cleared, and put an **⚠️ scan incomplete** banner at the top if any audit batch failed. End with one line of confidence: *"N findings, each adversarially verified (and deterministically reachability-checked where the language allows); M refuted; K inconclusive."* Don't claim a deterministic guarantee the run didn't produce — on a non-Go target the deterministic half simply didn't run, and saying otherwise is the one overclaim that voids the report's credibility.
 
 ## Why these defaults
 
