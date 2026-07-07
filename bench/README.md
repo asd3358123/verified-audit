@@ -54,3 +54,36 @@ Two scoring bugs were caught *in the harness* during the work — most notably a
 ## Takeaway
 
 For audit-like tasks at realistic scale, the lever is not *more agents* — it's **one strong agent + load-bearing verification**. Spend the budget on verifying what you found, not on fanning out to find more.
+
+---
+
+# verdict-eval — does the *verify* step keep real bugs and kill false positives?
+
+Recall (above) measures the **find** half. But this tool is called *verified*-audit — the half it lives or dies on is **verify**, and recall says nothing about it. `verdict_eval.py` measures that half: it runs the tool's real `verify_one` path over a frozen gold set (`verdict_gold.jsonl`) whose keep/refute answer is known, and scores agreement.
+
+```bash
+export OPENROUTER_API_KEY=...
+python verdict_eval.py                       # 38 gold findings, verify each
+```
+
+The gold set has two classes: **keep** (a real planted defect the verifier should confirm) and **refute** (a fabricated finding citing real, *clean* code — a parameterized query mislabeled SQLi, a constant mislabeled a secret — the verifier should kill). A keep that gets refuted is a **false negative**, the dangerous direction for a security tool; a refute that gets confirmed is noise the verify missed. Keeps are tiered `core` (clear-cut, untrusted-input-to-sink) vs `debatable` (real but off-axis — float-money, static IV, TOCTOU); only `core` is the headline.
+
+## The result, and what it exposes (one run, `anthropic/claude-sonnet-4.6`)
+
+| axis | result |
+|---|---|
+| refute-agreement (false positives killed) | **10/10 (100%)** |
+| **core keep-agreement (real bugs kept)** | **4/23 (17%)** |
+| debatable keep | 0/5 |
+| inconclusive | 0 |
+
+The verify step kills false positives cleanly but **refutes 19 of 23 real defects** on these fixtures. This is not a harness artifact (0 inconclusive; every verdict is coherent and reasoned) — it is [METHODOLOGY §3's **"source, not just sink"**](../METHODOLOGY.md#3-verify--the-load-bearing-step) principle biting, quantified. The four survivors are exactly the findings that need no source-trace:
+
+- `app.py:12` (SQLi) and `app.py:24` (missing auth) — the Flask route carrying the untrusted input sits *inside* the verifier's ±30-line window, so reachability is visible.
+- `crypto_utils.py:3` and `shared/db.py:3` (hardcoded secrets) — a committed secret is a secret regardless of input flow; no reachability needed.
+
+Every refuted keep is **sink-only**: the taint *source* (the HTTP entry point) lives in another file or isn't wired up in the fixture at all, and on Python there is no deterministic reachability aid (`deadcode` is Go-only). Faced with a real sink it can't prove is reachable, the verifier applies its documented *"when in doubt, real=false"* rule and refutes. By its own rules it is correct; the cost is that on thin-reachability inputs it drops most sink-only findings.
+
+**That gap is the finding.** The two halves of the tool use different bars for "real": recall counts a defect as found the moment it's cited; verify demands a demonstrable source→sink path and drops it otherwise. Recall's 26/28 completely hides this — which is the whole reason the verify axis needs its own frozen benchmark. Treat `core keep-agreement` the way the [SLI section](../METHODOLOGY.md#the-failure-moves-up-a-level-watch-the-rate) treats inconclusive rate: a drop across releases means the verify step's refute-bias is starving recall, the direction this method most wants to catch.
+
+Numbers vary run to run (temperature 0, but the provider isn't deterministic); `verdict_eval.py` appends each run to `verdict_history.jsonl` and exits non-zero only on a **false negative** — a killed real bug — matching the tool's own red line.
