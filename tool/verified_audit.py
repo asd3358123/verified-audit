@@ -305,8 +305,9 @@ def load_deadcode(repo: str, lang: str = "go") -> set | None:
     if r.returncode != 0:
         # non-zero exit (e.g. the repo doesn't build) means the output is not a verdict; an empty
         # set here would print "0 unreachable funcs" as if deadcode had actually run. Disable it.
+        err = r.stderr.strip()
         print(f"[warn] deadcode exited {r.returncode} — dead-code auto-refute disabled: "
-              f"{r.stderr.strip()[:200]}", file=sys.stderr)
+              f"{err[:200]}{'…' if len(err) > 200 else ''}", file=sys.stderr)
         return None
     dead: set = set()
     for ln in r.stdout.splitlines():
@@ -350,7 +351,12 @@ def caller_context(repo: str, name: str, k: int = 10) -> str:
     prod = [h for h in out
             if len(h.split(":", 2)) == 3 and not defpat.search(h.split(":", 2)[2])
             and "_test.go" not in h.split(":", 1)[0] and not _is_comment(h)]
-    return "production call sites:\n" + "\n".join(prod[:k]) if prod else "(no direct production call sites grep'd)"
+    if not prod:
+        return "(no direct production call sites grep'd)"
+    # never truncate silently: the verifier judges reachability from this list — hiding call sites
+    # without saying so could turn "reachable from untrusted input" into a false refute.
+    more = f"\n…[+{len(prod) - k} more call sites not shown]" if len(prod) > k else ""
+    return "production call sites:\n" + "\n".join(prod[:k]) + more
 
 
 # ── audit + verify ──────────────────────────────────────────────────────────────
