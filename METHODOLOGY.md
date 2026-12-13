@@ -31,6 +31,7 @@ This is the part most pipelines get wrong, and it is what makes the output safe 
 
 - A verifier that **errors, times out, or returns an unparseable verdict** is **inconclusive** — neither a pass nor a refute. Put it in its own bucket and surface it. Never let it fall through silently: a dropped real finding is a false negative, the dangerous failure for a gate.
 - If an **audit batch** fails to parse, the scan is **incomplete** — say so loudly (a banner), because "no findings" from a failed call is indistinguishable from "no findings because the code is clean."
+- If the audit agent opens files itself (rather than being handed their contents), have it return **`files_read`** — every in-scope file it read end to end — and diff that against the scope. An in-scope file that is missing from it makes the scan **incomplete** too: "no findings" in a file nobody read is not "clean."
 - In a hard-gate mode, an incomplete scan must **not** pass.
 
 ### The failure moves up a level: watch the *rate*
@@ -43,7 +44,7 @@ The tool implements exactly this split: `--json-summary` writes the per-run coun
 
 ## 4. Report
 
-Output only the verified findings (each with `file:line`, the concrete attack, the verifier's reason). Then list the **refuted** findings and why — transparency is what makes the report trustworthy. Give **inconclusive** findings their own section so they aren't mistaken for cleared, and put an **⚠️ scan incomplete** banner at the top if any audit batch failed. End with one line of confidence: *"N findings, each adversarially verified (and deterministically reachability-checked where the language allows); M refuted; K inconclusive."* Don't claim a deterministic guarantee the run didn't produce — on a non-Go target the deterministic half simply didn't run, and saying otherwise is the one overclaim that voids the report's credibility.
+Output only the verified findings (each with `file:line`, the concrete attack, the verifier's reason). Then list the **refuted** findings and why — transparency is what makes the report trustworthy. Give **inconclusive** findings their own section so they aren't mistaken for cleared, and put an **⚠️ scan incomplete** banner at the top if any audit batch failed or an in-scope file went unread. End with one line of confidence: *"N findings, each adversarially verified (and deterministically reachability-checked where the language allows); M refuted; K inconclusive."* Don't claim a deterministic guarantee the run didn't produce — on a non-Go target the deterministic half simply didn't run, and saying otherwise is the one overclaim that voids the report's credibility.
 
 ## Why these defaults
 
