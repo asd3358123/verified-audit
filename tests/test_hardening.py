@@ -4,6 +4,7 @@ The tool reads an attacker-controllable repo (unattended CI gate / fleet scan) a
 LLM. These lock in that audited content — file paths, symlinks, source, grep hits — is treated as
 DATA that stays inside the repo, never as instructions and never as a path out of the tree.
 """
+import hashlib
 import json
 import os
 import re
@@ -107,6 +108,15 @@ def test_verify_prompt_claim_fields_stay_inside_the_markers_on_one_line(tmp_path
     assert claim[0] == claim[-1] == "\n" and not va._CTL.search(claim[1:-1])
 
 
+@pytest.mark.parametrize("field,base", CLAIM_FIELDS)
+def test_verify_prompt_quotes_each_claim_field_untrimmed(tmp_path, monkeypatch, field, base):
+    # control characters become spaces, and that is the only rewrite verify_one() makes: the verifier
+    # judges the claim it was handed, surrounding spaces included.
+    f = {**dict(CLAIM_FIELDS), field: f"  {base}  "}
+    bodies, _ = _marked(_verify_prompt(tmp_path, monkeypatch, **{field: f[field]}))
+    assert bodies[0] == f'\n"{f["type"]} — {f["attack"]}" at {f["file"]}:{f["line"]}.\n'
+
+
 def _main_verify_prompts(tmp_path, monkeypatch, audit_reply, *scope):
     """Run main() with the LLM stubbed and return [(marker nonce, verify user prompt)]. `audit_reply`
     gets the nonce the audit model was shown and returns the findings it answers with."""
@@ -162,6 +172,94 @@ def test_main_sarif_rule_message_and_file_name_stay_inside_the_markers(tmp_path,
     bodies, rest = _marked(prompt, nonce)
     assert all(SENTINEL + tag in bodies[0] for tag in ("_FILE", "_RULE", "_MSG"))
     assert SENTINEL not in rest and not va._CTL.search(bodies[0][1:-1])
+
+
+FINDINGS = [{"file": "app.py", "line": 4, "type": "cmd-injection", "attack": SENTINEL},
+            {"file": "app.py", "line": 4, "type": "cmd-injection", "attack": f"  x {SENTINEL}  "},
+            {"file": "app.py", "line": 4, "type": "cmd\ninjection", "attack": f"  x\n{SENTINEL}  "}]
+MODES = ["paths", "diff", "sarif"]
+
+
+def _scoped_repo(tmp_path, monkeypatch, mode, FINDING):
+    """tmp_path/repo holding PY_SRC as app.py, and the main() arguments that scope it the `mode` way."""
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / "app.py").write_text(PY_SRC)
+    if mode == "paths":
+        return "--paths", "."
+    if mode == "diff":      # which files changed is git's job and tested on its own: hand main() the list
+        monkeypatch.setattr(va, "changed_files", lambda repo, base, lang: ["app.py"])
+        return "--diff", "HEAD~1"
+    s = tmp_path / "s.sarif"                                  # the scanner reports FINDING
+    s.write_text(json.dumps({"runs": [{"tool": {"driver": {"name": "t"}}, "results": [{
+        "ruleId": FINDING["type"], "level": "error", "message": {"text": FINDING["attack"]},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": "app.py"},
+                                            "region": {"startLine": 4}}}]}]}]}))
+    return "--sarif", str(s)
+
+
+@pytest.mark.parametrize("FINDING", FINDINGS)
+@pytest.mark.parametrize("mode", MODES)
+def test_main_claim_block_holds_however_the_run_is_scoped(tmp_path, monkeypatch, mode, FINDING):
+    # a --diff run builds the same verify prompt as the other two: guard in the system prompt, three
+    # blocks fenced with its marker, and in the first the claim as reported — one line, nowhere else.
+    scope = _scoped_repo(tmp_path, monkeypatch, mode, FINDING)
+    [(nonce, prompt)] = _main_verify_prompts(tmp_path, monkeypatch, lambda nonce: [dict(FINDING)], *scope)
+    bodies, rest = _marked(prompt, nonce)
+    attack = FINDING["attack"].replace("\n", " ")
+    if mode == "sarif":
+        attack = attack.strip()                               # load_sarif() trims the scanner's message
+    assert len(bodies) == 3 and SENTINEL not in rest
+    assert bodies[0] == f'\n"{FINDING["type"].replace(chr(10), " ")} — {attack}" at app.py:4.\n'
+
+
+MARKER = re.compile(r"<<<(?:END_)?UNTRUSTED_INPUT ([^>]*)>>>")
+
+
+@pytest.mark.parametrize("FINDING", FINDINGS)
+@pytest.mark.parametrize("mode", MODES)
+def test_main_verify_marker_is_a_draw_of_its_own_from_secrets(tmp_path, monkeypatch, mode, FINDING):
+    # A forged closing marker fails only because nobody upstream of the verify prompt can know the real
+    # one. So, however the run is scoped: the verify marker and the one the audit model is shown are
+    # each a draw of their own from `secrets`, 64 bits or more (no constant, no shared marker, neither
+    # computed from the other), and nothing the audit model is sent depends on the verify draw. (That
+    # last check compares two runs, so it also needs the audit prompt to be the same from run to run.)
+    scope = _scoped_repo(tmp_path, monkeypatch, mode, FINDING)
+
+    def run(redraw=None):
+        """main() with the LLM stubbed → (values drawn, what the audit model was sent, the verifier)."""
+        drawn, audit, verify = [], [], []
+
+        def token_hex(nbytes):      # draw i: a value unrelated to the other draws; `redraw` changes one
+            seed = repr((len(drawn), len(drawn) == redraw)).encode()
+            drawn.append(hashlib.sha256(seed).hexdigest()[:2 * nbytes])
+            return drawn[-1]
+
+        def chat(cli, model, sysp, user):
+            if sysp.startswith(va.AUDIT_SYS):
+                audit.append(sysp + user)
+                return {"findings": [dict(FINDING)]}
+            verify.append(sysp + user)
+            return {"real": True, "severity": "high", "reason": "r"}
+
+        monkeypatch.setattr(va.secrets, "token_hex", token_hex)
+        monkeypatch.setattr(va, "make_client", lambda: None)
+        monkeypatch.setattr(va, "chat", chat)
+        monkeypatch.setattr("sys.argv", ["verified_audit.py", "--repo", str(tmp_path / "repo"), *scope,
+                                         "--lang", "python", "--out", str(tmp_path / "report.md")])
+        va.main()
+        return drawn, audit, verify
+
+    drawn, audit, [verify] = run()
+    [marker] = set(MARKER.findall(verify))                    # one marker throughout the verify prompt
+    bodies, rest = _marked(verify, marker)
+    assert len(bodies) == 4 and SENTINEL not in rest           # guard + claim, cited code, call sites
+    theirs = set(MARKER.findall("".join(audit)))              # the audit model's
+    assert len(audit) == len(theirs) == (mode != "sarif")
+    assert all(m in drawn and len(m) >= 16 for m in {marker} | theirs) and marker not in theirs
+    k = drawn.index(marker)
+    drawn2, audit2, [verify2] = run(redraw=k)                 # the same run, but for the verify draw
+    assert drawn2[k] != marker and set(MARKER.findall(verify2)) == {drawn2[k]}
+    assert audit2 == audit
 
 
 # ── P2: caller_context can't be poisoned by a comment posing as a call site ───────
