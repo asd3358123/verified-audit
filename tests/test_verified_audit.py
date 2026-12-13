@@ -197,8 +197,8 @@ def test_run_audit_non_list_findings_counts_batch_failed(tmp_path, monkeypatch):
     # not as a successful batch that found nothing.
     (tmp_path / "a.go").write_text("package a\n")
     monkeypatch.setattr(va, "chat", lambda *a, **k: {"findings": "not-a-list"})
-    findings, failed, total = va.run_audit(None, str(tmp_path), ["a.go"], "m")
-    assert findings == [] and failed == 1 and total == 1
+    findings, failed, total, unread = va.run_audit(None, str(tmp_path), ["a.go"], "m")
+    assert findings == [] and failed == 1 and total == 1 and unread == []
 
 
 def test_sarif_result_without_location_is_kept_not_dropped(tmp_path):
@@ -236,3 +236,141 @@ def test_json_summary_zero_denominator_no_div_by_zero(tmp_path):
     d = json.loads(p.read_text())
     assert d["inconclusive_rate"] == 0.0 and d["audit_fail_rate"] == 0.0
     assert d["incomplete"] is False
+
+
+# ── unread in-scope files: "nobody read it" must never read as "clean" ────────────
+def test_run_audit_reports_oversized_and_unreadable_files_as_unread(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(va, "MAX_FILE_BYTES", 200)
+    (tmp_path / "ok.go").write_text("package a\n")
+    (tmp_path / "big.go").write_text("package a\n// " + "A" * 300 + "\n")
+    seen = []
+    monkeypatch.setattr(va, "chat", lambda cli, model, sysp, user: seen.append(user) or {"findings": []})
+    # gone.go: in scope, but cannot be opened by the time it is read (deleted / permissions / race)
+    findings, failed, total, unread = va.run_audit(None, str(tmp_path), ["ok.go", "big.go", "gone.go"], "m")
+    assert unread == ["big.go", "gone.go"]
+    assert (findings, failed, total) == ([], 0, 1)
+    # an empty FILE block for a file nobody read would tell the model "empty file, nothing to find"
+    assert "FILE: ok.go" in seen[0] and "big.go" not in seen[0] and "gone.go" not in seen[0]
+    err = capsys.readouterr().err
+    assert "big.go was not read" in err and "gone.go was not read" in err
+
+
+def test_run_audit_empty_file_was_read_not_unread(tmp_path, monkeypatch):
+    (tmp_path / "empty.go").write_text("")
+    monkeypatch.setattr(va, "chat", lambda *a, **k: {"findings": []})
+    assert va.run_audit(None, str(tmp_path), ["empty.go"], "m") == ([], 0, 1, [])
+
+
+def test_read_lines_size_boundary(tmp_path, monkeypatch):
+    monkeypatch.setattr(va, "MAX_FILE_BYTES", 200)
+    (tmp_path / "at.go").write_text("A" * 200)
+    (tmp_path / "over.go").write_text("A" * 201)
+    assert va._read_lines(str(tmp_path / "at.go")) == ["A" * 200]     # exactly at the limit → read
+    assert va._read_lines(str(tmp_path / "over.go")) is None          # one past it → not read
+
+
+def test_render_unread_files_banner_and_list():
+    md = va.render(["scope"], [], [], [], [], 0, 0, unread=["pkg/big.go", "pkg/gone.go"])
+    assert "SCAN INCOMPLETE" in md and "2 in-scope file(s) were not read" in md
+    assert "## Not read" in md and "`pkg/big.go`" in md and "`pkg/gone.go`" in md
+
+
+def test_render_unread_file_names_are_escaped():
+    # file names come from the audited repo — attacker-controllable, and a newline is legal in one
+    md = va.render(["scope"], [], [], [], [], 0, 0, unread=["a\r\n## Fake section\n<details>`x`.go"])
+    assert "\n## Fake section" not in md and "\r" not in md
+    assert "<details>" not in md and "&lt;details&gt;" in md
+    assert "`x`" not in md                    # a backtick in the name would close the code span early
+
+
+def test_json_summary_unread_files_mark_incomplete(tmp_path):
+    p = tmp_path / "s.json"
+    va.write_json_summary(str(p), scope=[], raised=0, confirmed=0, refuted=0,
+                          inconclusive=0, audit_failed=0, audit_total=1, files_unread=2)
+    d = json.loads(p.read_text())
+    assert d["files_unread"] == 2 and d["incomplete"] is True
+    va.write_json_summary(str(p), scope=[], raised=0, confirmed=0, refuted=0,
+                          inconclusive=0, audit_failed=0, audit_total=1)
+    d = json.loads(p.read_text())
+    assert d["files_unread"] == 0 and d["incomplete"] is False
+
+
+def _gate(tmp_path, monkeypatch, lang, findings, *scope, fail_on="confirmed"):
+    """Run main() over tmp_path/repo (as a hard gate unless `fail_on` says otherwise) with the LLM
+    stubbed: the audit pass returns `findings`, every verify refutes. Returns (exit code, report,
+    json summary)."""
+    out, summ = tmp_path / "report.md", tmp_path / "summary.json"
+    monkeypatch.setattr(va, "MAX_FILE_BYTES", 200)
+    monkeypatch.setattr(va, "make_client", lambda: None)
+    monkeypatch.setattr(va, "chat", lambda cli, model, sysp, user:
+                        {"findings": findings} if sysp.startswith(va.AUDIT_SYS)
+                        else {"real": False, "severity": "low", "reason": "r"})
+    monkeypatch.setattr("sys.argv", ["verified_audit.py", "--repo", str(tmp_path / "repo"),
+                                     *(scope or ("--paths", ".")),
+                                     "--lang", lang, "--out", str(out), "--json-summary", str(summ),
+                                     "--fail-on", fail_on])
+    return va.main(), out.read_text(), json.loads(summ.read_text())
+
+
+@pytest.mark.parametrize("oversized", [True, False])
+def test_gate_fails_on_unread_file_when_audit_finds_nothing(tmp_path, monkeypatch, oversized):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "ok.go").write_text("package a\n")
+    if oversized:
+        (repo / "big.go").write_text("package a\n// " + "A" * 300 + "\n")
+    rc, md, summary = _gate(tmp_path, monkeypatch, "go", [])
+    assert rc == (1 if oversized else 0)
+    assert ("SCAN INCOMPLETE" in md) is oversized and ("big.go" in md) is oversized
+    assert summary["incomplete"] is oversized and summary["files_unread"] == (1 if oversized else 0)
+
+
+@pytest.mark.parametrize("oversized", [True, False])
+def test_gate_fails_on_unread_file_when_every_finding_is_refuted(tmp_path, monkeypatch, oversized):
+    # the unread file is the ONLY reason to fail here: nothing confirmed, nothing inconclusive.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("import os\n\ndef handler(req):\n    os.system(req)\n")
+    if oversized:
+        (repo / "big.py").write_text("# " + "A" * 300 + "\n")
+    rc, md, summary = _gate(tmp_path, monkeypatch, "python",
+                            [{"file": "app.py", "line": 4, "type": "cmd-injection", "attack": "x"}])
+    assert (summary["confirmed"], summary["refuted"], summary["inconclusive"]) == (0, 1, 0)
+    assert rc == (1 if oversized else 0)
+    assert ("SCAN INCOMPLETE" in md) is oversized and ("big.py" in md) is oversized
+    assert summary["incomplete"] is oversized and summary["files_unread"] == (1 if oversized else 0)
+
+
+@pytest.mark.parametrize("findings", [[], [{"file": "app.py", "line": 4, "type": "cmd-injection", "attack": "x"}]])
+def test_advisory_mode_reports_unread_file_but_exits_zero(tmp_path, monkeypatch, findings):
+    # --fail-on never: the banner still shows, the exit code stays 0 — on the no-findings early
+    # return and on the normal path alike.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("import os\n\ndef handler(req):\n    os.system(req)\n")
+    (repo / "big.py").write_text("# " + "A" * 300 + "\n")
+    rc, md, summary = _gate(tmp_path, monkeypatch, "python", findings, fail_on="never")
+    assert rc == 0 and "SCAN INCOMPLETE" in md and summary["incomplete"] is True
+
+
+def test_gate_fails_when_every_in_scope_file_is_unread(tmp_path, monkeypatch):
+    # zero batches sent, zero findings — the emptiest possible run must still not pass as clean.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "big.go").write_text("package a\n// " + "A" * 300 + "\n")
+    rc, md, summary = _gate(tmp_path, monkeypatch, "go", [])
+    assert rc == 1 and "SCAN INCOMPLETE" in md and "big.go" in md
+    assert (summary["audit_total"], summary["files_unread"], summary["incomplete"]) == (0, 1, True)
+
+
+def test_gate_sarif_mode_has_no_audit_pass_so_nothing_is_unread(tmp_path, monkeypatch):
+    # triage mode reads files only at verify time (an unreadable one surfaces as inconclusive there);
+    # the unread-file accounting must stay at zero and must not break the run.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "app.py").write_text("import os\n\ndef handler(req):\n    os.system(req)\n")
+    s = tmp_path / "s.sarif"
+    _write_sarif(s, "app.py", line=4)
+    rc, md, summary = _gate(tmp_path, monkeypatch, "python", [], "--sarif", str(s))
+    assert rc == 0 and "SCAN INCOMPLETE" not in md and "## Not read" not in md
+    assert (summary["refuted"], summary["files_unread"], summary["incomplete"]) == (1, 0, False)

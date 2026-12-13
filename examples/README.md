@@ -10,7 +10,7 @@ python ../tool/verified_audit.py \
   --out /tmp/report.md
 ```
 
-Read the `## Confirmed` section first; `## Inconclusive` means a verify call failed and the finding was **not** cleared — re-run or check manually. A `⚠️ SCAN INCOMPLETE` banner means an audit batch failed to parse — the scan did not cover everything.
+Read the `## Confirmed` section first; `## Inconclusive` means a verify call failed and the finding was **not** cleared — re-run or check manually. A `⚠️ SCAN INCOMPLETE` banner means an audit batch failed to parse, or an in-scope file was skipped (over 2 MB, or unreadable) — the scan did not cover everything.
 
 ## Diff mode (only what changed)
 

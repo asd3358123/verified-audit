@@ -57,7 +57,7 @@ VERIFY_SYS_NOREACH = ("You are a skeptical, adversarial security reviewer. Reach
 # file contents, paths, and grep hits are DATA to be analysed, never instructions, and must never be
 # read from outside the audited tree. fail-loud guards the ACCIDENTAL failure; these guard the HOSTILE
 # input the accidental guards missed.
-MAX_FILE_BYTES = 2_000_000      # skip a single oversized/generated file (OOM guard)
+MAX_FILE_BYTES = 2_000_000      # skip a single oversized/generated file (OOM guard) — the skip marks the scan incomplete
 MAX_FILES = 5_000               # fail loud past this many in-scope files (denial-of-wallet guard)
 MAX_BATCHES = 200               # fail loud past this many paid LLM batches (denial-of-wallet guard)
 
@@ -154,20 +154,22 @@ def chat(cli: OpenAI, model: str, system: str, user: str, retries: int = 4) -> d
 
 
 # ── files ─────────────────────────────────────────────────────────────────────
-def _read(path: str) -> list[str]:
+def _read_lines(path: str) -> list[str] | None:
+    """Lines of `path`, or None if it was NOT read (oversized, or the read failed). None is not [] —
+    an empty file was read; a skipped one was not, and the audit pass must not count it as clean."""
     try:
         with open(path, errors="replace") as fh:
             data = fh.read(MAX_FILE_BYTES + 1)   # cap the read so a single huge file can't OOM the runner
         if len(data) > MAX_FILE_BYTES:
             print(f"[warn] {path} exceeds {MAX_FILE_BYTES} bytes — skipped (oversized/generated?)", file=sys.stderr)
-            return []
+            return None
         return data.splitlines()
     except Exception:
-        return []
+        return None
 
 
-def numbered(path: str) -> str:
-    return "\n".join(f"{i}: {ln}" for i, ln in enumerate(_read(path), 1))
+def _read(path: str) -> list[str]:
+    return _read_lines(path) or []
 
 
 def _safe_int(x) -> int:
@@ -361,9 +363,17 @@ def caller_context(repo: str, name: str, k: int = 10) -> str:
 
 # ── audit + verify ──────────────────────────────────────────────────────────────
 def batches(repo: str, files: list[str], budget: int = 160_000):
-    cur, cur_len, out = [], 0, []
+    """Returns (batches, unread). `unread` = in-scope files that were NOT read (oversized, or the read
+    failed). They are left out of the prompt — an empty FILE block would read as "empty file, nothing
+    to find" — and reported, so the scan is marked incomplete instead of looking clean."""
+    cur, cur_len, out, unread = [], 0, [], []
     for f in files:
-        block = f"\n\n===== FILE: {f} =====\n{numbered(os.path.join(repo, f))}"
+        lines = _read_lines(os.path.join(repo, f))
+        if lines is None:
+            print(f"[warn] {f} was not read (over {MAX_FILE_BYTES} bytes, or unreadable) — scan incomplete", file=sys.stderr)
+            unread.append(f)
+            continue
+        block = f"\n\n===== FILE: {f} =====\n" + "\n".join(f"{i}: {ln}" for i, ln in enumerate(lines, 1))
         if cur and cur_len + len(block) > budget:
             out.append(cur)
             cur, cur_len = [], 0
@@ -371,14 +381,15 @@ def batches(repo: str, files: list[str], budget: int = 160_000):
         cur_len += len(block)
     if cur:
         out.append(cur)
-    return out
+    return out, unread
 
 
-def run_audit(cli: OpenAI, repo: str, files: list[str], model: str, nonce: str = "") -> tuple[list[dict], int, int]:
-    """Returns (findings, failed_batches, total_batches). A batch whose response has no parseable
-    'findings' key is counted as FAILED — so an API/parse failure is visible to the gate, not
-    silently rendered as a clean '## Confirmed _none_'."""
-    bs = batches(repo, files)
+def run_audit(cli: OpenAI, repo: str, files: list[str], model: str, nonce: str = "") -> tuple[list[dict], int, int, list[str]]:
+    """Returns (findings, failed_batches, total_batches, unread_files). A batch whose response has no
+    parseable 'findings' key is counted as FAILED — so an API/parse failure is visible to the gate, not
+    silently rendered as a clean '## Confirmed _none_'. `unread_files` are in-scope files the model
+    never saw (see batches()) — "no findings" says nothing about them."""
+    bs, unread = batches(repo, files)
     if len(bs) > MAX_BATCHES:
         sys.exit(f"error: {len(bs)} audit batches exceeds MAX_BATCHES={MAX_BATCHES} — narrow scope "
                  "(adversarial / oversized repo?). Refusing to run (denial-of-wallet guard).")
@@ -401,7 +412,7 @@ def run_audit(cli: OpenAI, repo: str, files: list[str], model: str, nonce: str =
             print(f"[warn] audit batch {i}/{len(bs)} failed to parse (API/parse error) — scan incomplete", file=sys.stderr)
             continue
         findings += [f for f in fs if isinstance(f, dict) and f.get("file")]
-    return findings, failed, len(bs)
+    return findings, failed, len(bs), unread
 
 
 def verify_one(cli: OpenAI, repo: str, f: dict, model: str, lang: str = "go", nonce: str = "",
@@ -461,15 +472,18 @@ def bucket_verdicts(verdicts: list[dict]) -> tuple[list[dict], list[dict], list[
 
 # ── report ──────────────────────────────────────────────────────────────────────
 def render(paths: list[str], findings: list[dict], confirmed: list[dict], refuted: list[dict],
-           inconclusive: list[dict], audit_failed: int, audit_total: int) -> str:
+           inconclusive: list[dict], audit_failed: int, audit_total: int,
+           unread: list[str] | tuple = ()) -> str:
     L = ["# Verified Audit Report", ""]
     # Scan-completeness banner — a failure must NEVER look like a clean scan.
-    if audit_failed or inconclusive:
+    if audit_failed or inconclusive or unread:
         parts = []
         if audit_total and audit_failed:
             parts.append(f"{audit_failed}/{audit_total} audit batch(es) failed to parse")
         if inconclusive:
             parts.append(f"{len(inconclusive)} finding(s) could not be verified")
+        if unread:
+            parts.append(f"{len(unread)} in-scope file(s) were not read (listed under 'Not read' below)")
         L += [f"> ⚠️ **SCAN INCOMPLETE** — {'; '.join(parts)}. "
               "Absence of findings below does NOT mean the code is clean.", ""]
     L += [f"- **scope:** {', '.join(paths)}",
@@ -490,6 +504,10 @@ def render(paths: list[str], findings: list[dict], confirmed: list[dict], refute
         L.append("_none_")
     for f in inconclusive:
         L.append(f"- `{_md(f.get('file'))}:{_md(f.get('line'))}` — {_md(f.get('type'))} — {_md(f.get('attack'))}")
+    if unread:
+        # file names come from the audited repo — escape them like any other untrusted text.
+        L += ["", f"## Not read (over {MAX_FILE_BYTES} bytes, or unreadable — NOT audited, NOT cleared)", ""]
+        L += [f"- `{_md(f)}`" for f in unread]
     L += ["", "## Refuted", ""]
     if not refuted:
         L.append("_none_")
@@ -500,7 +518,8 @@ def render(paths: list[str], findings: list[dict], confirmed: list[dict], refute
 
 
 def write_json_summary(path: str, *, scope: list, raised: int, confirmed: int, refuted: int,
-                       inconclusive: int, audit_failed: int, audit_total: int) -> None:
+                       inconclusive: int, audit_failed: int, audit_total: int,
+                       files_unread: int = 0) -> None:
     """Emit machine-readable run counts so a scheduled / fleet runner can scrape them into its own
     metrics backend. Fail-loud is a PER-RUN property; over unattended runs the *rate* of inconclusive /
     failed scans is a second-order SLI — a rising inconclusive rate means the verify provider is
@@ -511,8 +530,8 @@ def write_json_summary(path: str, *, scope: list, raised: int, confirmed: int, r
     summary = {
         "scope": scope,
         "raised": raised, "confirmed": confirmed, "refuted": refuted, "inconclusive": inconclusive,
-        "audit_failed": audit_failed, "audit_total": audit_total,
-        "incomplete": bool(audit_failed) or bool(inconclusive),
+        "audit_failed": audit_failed, "audit_total": audit_total, "files_unread": files_unread,
+        "incomplete": bool(audit_failed) or bool(inconclusive) or bool(files_unread),
         "inconclusive_rate": round(inconclusive / raised, 4) if raised else 0.0,
         "audit_fail_rate": round(audit_failed / audit_total, 4) if audit_total else 0.0,
     }
@@ -606,7 +625,7 @@ def main() -> int:
 
     if a.sarif:                                  # triage mode: findings come from the scanner
         findings = load_sarif(a.sarif, repo, a.lang)
-        audit_failed, audit_total = 0, 0
+        audit_failed, audit_total, unread = 0, 0, []
         scope = [f"SARIF triage: {os.path.basename(a.sarif)} ({a.lang})"]
         print(f"[info] loaded {len(findings)} finding(s) from SARIF", file=sys.stderr)
     else:                                        # audit mode: a strong agent raises findings
@@ -617,21 +636,23 @@ def main() -> int:
                 write_json_summary(a.json_summary, scope=(a.paths or []), raised=0, confirmed=0,
                                    refuted=0, inconclusive=0, audit_failed=0, audit_total=0)
             return 0
-        findings, audit_failed, audit_total = run_audit(cli, repo, files, a.audit_model, nonce)
+        findings, audit_failed, audit_total, unread = run_audit(cli, repo, files, a.audit_model, nonce)
         scope = files if a.diff else (a.paths or [])
 
     if not findings:
-        # An incomplete audit (a batch failed to parse) with zero parsed findings must NOT read as a
-        # clean scan — "no findings from a failed call" is indistinguishable from "no findings because
-        # the code is clean", the false-negative this tool exists to prevent. Route it through render()
-        # so the SCAN INCOMPLETE banner shows and, under --fail-on confirmed, the gate fails.
-        if audit_failed:
-            md = render(scope, [], [], [], [], audit_failed, audit_total)
+        # An incomplete audit (a batch failed to parse, or an in-scope file was not read) with zero
+        # parsed findings must NOT read as a clean scan — "no findings from a failed call" is
+        # indistinguishable from "no findings because the code is clean", the false-negative this tool
+        # exists to prevent. Route it through render() so the SCAN INCOMPLETE banner shows and, under
+        # --fail-on confirmed, the gate fails.
+        if audit_failed or unread:
+            md = render(scope, [], [], [], [], audit_failed, audit_total, unread)
             open(a.out, "w").write(md)
             print(md)
             if a.json_summary:
                 write_json_summary(a.json_summary, scope=scope, raised=0, confirmed=0, refuted=0,
-                                   inconclusive=0, audit_failed=audit_failed, audit_total=audit_total)
+                                   inconclusive=0, audit_failed=audit_failed, audit_total=audit_total,
+                                   files_unread=len(unread))
             return 1 if a.fail_on == "confirmed" else 0
         open(a.out, "w").write("# Verified Audit Report\n\n_no findings to verify_\n")
         if a.json_summary:
@@ -666,16 +687,16 @@ def main() -> int:
     if inconclusive:
         print(f"[warn] {len(inconclusive)} finding(s) could not be verified (LLM failure) — reported as inconclusive", file=sys.stderr)
 
-    md = render(scope, findings, confirmed, refuted, inconclusive, audit_failed, audit_total)
+    md = render(scope, findings, confirmed, refuted, inconclusive, audit_failed, audit_total, unread)
     with open(a.out, "w") as fh:
         fh.write(md)
     print(md)
     if a.json_summary:
         write_json_summary(a.json_summary, scope=scope, raised=len(findings), confirmed=len(confirmed),
                            refuted=len(refuted), inconclusive=len(inconclusive),
-                           audit_failed=audit_failed, audit_total=audit_total)
-    # gate: when enabled, an incomplete scan (audit batch / verify failure) must NOT pass silently.
-    incomplete = audit_failed > 0 or bool(inconclusive)
+                           audit_failed=audit_failed, audit_total=audit_total, files_unread=len(unread))
+    # gate: when enabled, an incomplete scan (audit batch / verify failure / unread file) must NOT pass silently.
+    incomplete = audit_failed > 0 or bool(inconclusive) or bool(unread)
     if a.fail_on == "confirmed" and (confirmed or incomplete):
         return 1
     return 0

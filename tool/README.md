@@ -54,7 +54,7 @@ python verified_audit.py --repo /path/to/repo --sarif semgrep.sarif --lang types
 | `--out` | `audit-report.md` | report path |
 | `--json-summary` | — | also write machine-readable run counts + rates (JSON) here, for scraping into a metrics backend — see below |
 
-The report has **Confirmed / Inconclusive / Refuted** sections; if an audit batch failed to parse it carries a `⚠️ SCAN INCOMPLETE` banner. `[info] auto-refuted N` on stderr tells you the dead-code refute actually fired.
+The report has **Confirmed / Inconclusive / Refuted** sections; if an audit batch failed to parse, or an in-scope file was skipped (over 2 MB, or unreadable — listed under **Not read**), it carries a `⚠️ SCAN INCOMPLETE` banner. `[info] auto-refuted N` on stderr tells you the dead-code refute actually fired.
 
 ## Wire into CI (pre-ship gate)
 
@@ -68,7 +68,7 @@ Start `--fail-on never` (advisory: report only). Flip to `--fail-on confirmed` o
 
 ## Monitor the inconclusive rate (unattended runs)
 
-Fail-loud is a *per-run* property: a failed verify surfaces as **inconclusive**, a failed audit batch flips the **⚠️ SCAN INCOMPLETE** banner, and under `--fail-on confirmed` either fails the gate. But once this runs unattended — scheduled, across a fleet, or in the advisory phase — a single red run is visible while a *slow creep* in the inconclusive rate is not. That rate is a second-order SLI: when it climbs, your verify provider is degrading or path resolution is silently breaking, i.e. false-negative risk is rising — the exact thing this tool exists to prevent.
+Fail-loud is a *per-run* property: a failed verify surfaces as **inconclusive**, a failed audit batch or a skipped in-scope file flips the **⚠️ SCAN INCOMPLETE** banner, and under `--fail-on confirmed` any of these fails the gate. But once this runs unattended — scheduled, across a fleet, or in the advisory phase — a single red run is visible while a *slow creep* in the inconclusive rate is not. That rate is a second-order SLI: when it climbs, your verify provider is degrading or path resolution is silently breaking, i.e. false-negative risk is rising — the exact thing this tool exists to prevent.
 
 `--json-summary` makes the numbers scrapeable (the tool keeps no history itself — your metrics stack does):
 
@@ -76,7 +76,7 @@ Fail-loud is a *per-run* property: a failed verify surfaces as **inconclusive**,
 python verified_audit.py --repo . --diff <base_sha> --out report.md --json-summary summary.json
 cat summary.json
 # { "raised": 12, "confirmed": 3, "refuted": 7, "inconclusive": 2,
-#   "audit_failed": 0, "audit_total": 1, "incomplete": true,
+#   "audit_failed": 0, "audit_total": 1, "files_unread": 0, "incomplete": true,
 #   "inconclusive_rate": 0.1667, "audit_fail_rate": 0.0 }
 ```
 
