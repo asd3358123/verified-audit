@@ -68,18 +68,21 @@ python verdict_eval.py                       # 38 gold findings, verify each
 
 The gold set has two classes: **keep** (a real planted defect the verifier should confirm) and **refute** (a fabricated finding citing real, *clean* code — a parameterized query mislabeled SQLi, a constant mislabeled a secret — the verifier should kill). A keep that gets refuted is a **false negative**, the dangerous direction for a security tool; a refute that gets confirmed is noise the verify missed. Keeps are tiered `core` (clear-cut, untrusted-input-to-sink) vs `debatable` (real but off-axis — float-money, static IV, TOCTOU); only `core` is the headline.
 
-## The result, and what it exposes (one run, `anthropic/claude-sonnet-4.6`)
+## The result, and what it exposes (two identical runs, `claude-sonnet-4.6`)
 
 | axis | result |
 |---|---|
 | refute-agreement (false positives killed) | **10/10 (100%)** |
-| **core keep-agreement (real bugs kept)** | **4/23 (17%)** |
+| **core keep-agreement (real bugs kept)** | **5/23 (21%)** |
 | debatable keep | 0/5 |
 | inconclusive | 0 |
 
-The verify step kills false positives cleanly but **refutes 19 of 23 real defects** on these fixtures. This is not a harness artifact (0 inconclusive; every verdict is coherent and reasoned) — it is [METHODOLOGY §3's **"source, not just sink"**](../METHODOLOGY.md#3-verify--the-load-bearing-step) principle biting, quantified. The four survivors are exactly the findings that need no source-trace:
+Measured 2026-12-13 at `c39f8fd`, with the model called through the Anthropic API directly instead of OpenRouter (same `verify_one`, same scoring). The release before it (`3394bb0`) scored 4/23 in the same setup — the same four survivors as the 2026-07-07 OpenRouter run.
+
+The verify step kills false positives cleanly but **refutes 18 of 23 real defects** on these fixtures. This is not a harness artifact (0 inconclusive; every verdict is coherent and reasoned) — it is [METHODOLOGY §3's **"source, not just sink"**](../METHODOLOGY.md#3-verify--the-load-bearing-step) principle biting, quantified. The five survivors are exactly the findings that need no source-trace:
 
 - `app.py:12` (SQLi) and `app.py:24` (missing auth) — the Flask route carrying the untrusted input sits *inside* the verifier's ±30-line window, so reachability is visible.
+- `auth.py:8` (unsalted SHA-1 password hash) — its caller `login()`, which takes the password, sits in the same window. A borderline keep: it was refuted until `c39f8fd` moved the claim inside the untrusted-input markers, the only one of the 38 verdicts that change moved.
 - `crypto_utils.py:3` and `shared/db.py:3` (hardcoded secrets) — a committed secret is a secret regardless of input flow; no reachability needed.
 
 Every refuted keep is **sink-only**: the taint *source* (the HTTP entry point) lives in another file or isn't wired up in the fixture at all, and on Python there is no deterministic reachability aid (`deadcode` is Go-only). Faced with a real sink it can't prove is reachable, the verifier applies its documented *"when in doubt, real=false"* rule and refutes. By its own rules it is correct; the cost is that on thin-reachability inputs it drops most sink-only findings.
