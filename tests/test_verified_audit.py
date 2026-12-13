@@ -6,6 +6,7 @@ calls are intentionally not exercised here (they need an API key and are non-det
 """
 import json
 import os
+import subprocess
 
 import pytest
 
@@ -374,3 +375,55 @@ def test_gate_sarif_mode_has_no_audit_pass_so_nothing_is_unread(tmp_path, monkey
     rc, md, summary = _gate(tmp_path, monkeypatch, "python", [], "--sarif", str(s))
     assert rc == 0 and "SCAN INCOMPLETE" not in md and "## Not read" not in md
     assert (summary["refuted"], summary["files_unread"], summary["incomplete"]) == (1, 0, False)
+
+
+# ── --diff scope: every changed file must reach the audit, whatever its name ──────
+CJK = "中文"      # a non-ASCII name; git prints it C-quoted ("\344\270\255…") unless told not to
+
+
+def _git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                   check=True, capture_output=True,
+                   env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+
+
+def _repo_with_change(tmp_path, names, body="package a\n"):
+    """A git repo at tmp_path/repo whose last commit adds `names` (so they are the diff vs HEAD~1)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "base.go").write_text("package a\n")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    for n in names:
+        (repo / n).write_text(body)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "change")
+    return repo
+
+
+def test_changed_files_keeps_names_git_would_quote(tmp_path):
+    # git C-quotes a path holding a non-ASCII byte, a quote, a tab, a backslash or a newline. The
+    # quoted string matches no file on disk, so the change used to drop out of scope unaudited.
+    names = [CJK + ".go", 'quo"te.go', "tab\tname.go", "back\\slash.go", "new\nline.go", "plain.go"]
+    repo = _repo_with_change(tmp_path, names)
+    assert sorted(va.changed_files(str(repo), "HEAD~1", "go")) == sorted(names)
+
+
+@pytest.mark.parametrize("name", [CJK + ".py", "a\n## Fake section\n.py"])
+def test_diff_mode_audits_a_changed_file_git_would_quote(tmp_path, monkeypatch, name):
+    # end to end: this used to report "no python source files in scope" and pass the gate.
+    repo = _repo_with_change(tmp_path, [name], body="import os\n\ndef handler(req):\n    os.system(req)\n")
+    rc, md, summary = _gate(tmp_path, monkeypatch, "python",
+                            [{"file": name, "line": 4, "type": "cmd-injection", "attack": "x"}],
+                            "--diff", "HEAD~1")
+    assert "source files in scope" not in md
+    assert (summary["audit_total"], summary["raised"], summary["refuted"]) == (1, 1, 1)
+    assert va._md(name) in md and "\n## Fake section" not in md
+
+
+def test_render_escapes_scope_entries():
+    # in --diff mode the scope line lists the changed files — names picked by whoever wrote the change
+    md = va.render(["ok.go", "a\n## Fake section\n<details>.go"], [], [], [], [], 0, 0)
+    assert "- **scope:** ok.go, " in md
+    assert "\n## Fake section" not in md and "<details>" not in md

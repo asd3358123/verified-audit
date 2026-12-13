@@ -247,14 +247,17 @@ def expand(repo: str, paths: list[str], lang: str) -> list[str]:
 
 
 def changed_files(repo: str, base: str, lang: str) -> list[str]:
-    r = subprocess.run(["git", "-C", repo, "diff", "--name-only", f"{base}...HEAD"],
-                       capture_output=True, text=True)
+    # -z: NUL-separated, verbatim paths. Without it git C-quotes any path holding a non-ASCII byte, a
+    # quote, a tab, a backslash or a newline ("\344\270\255.go"); the quoted string matches no file on
+    # disk, so the changed file silently dropped out of scope — never audited, never reported.
+    r = subprocess.run(["git", "-C", repo, "diff", "--name-only", "-z", f"{base}...HEAD"],
+                       capture_output=True)
     if r.returncode != 0:
         # a failed diff (bad base SHA, or a shallow clone that doesn't have it) must not read as
         # "no files changed" — the gate would pass on an unscanned change. Fail loud instead.
         sys.exit(f"error: git diff {base}...HEAD failed — bad base SHA, or a shallow clone? "
-                 f"(actions/checkout needs fetch-depth: 0)\n{r.stderr.strip()}")
-    return [p for p in r.stdout.splitlines()
+                 f"(actions/checkout needs fetch-depth: 0)\n{r.stderr.decode(errors='replace').strip()}")
+    return [p for p in map(os.fsdecode, r.stdout.split(b"\0"))
             if _auditable(p, lang) and os.path.isfile(os.path.join(repo, p))
             and not os.path.islink(os.path.join(repo, p))       # a tracked symlink can point out of tree
             and _resolve_within(repo, p) is not None]
@@ -486,7 +489,8 @@ def render(paths: list[str], findings: list[dict], confirmed: list[dict], refute
             parts.append(f"{len(unread)} in-scope file(s) were not read (listed under 'Not read' below)")
         L += [f"> ⚠️ **SCAN INCOMPLETE** — {'; '.join(parts)}. "
               "Absence of findings below does NOT mean the code is clean.", ""]
-    L += [f"- **scope:** {', '.join(paths)}",
+    # in --diff mode the scope is the changed-file list — names come from the audited repo, so escape.
+    L += [f"- **scope:** {', '.join(_md(p) for p in paths)}",
           f"- **raised:** {len(findings)} · **confirmed:** {len(confirmed)} · "
           f"**refuted:** {len(refuted)} · **inconclusive:** {len(inconclusive)} "
           "(dead-code refutes are deterministic, via `deadcode`)",
