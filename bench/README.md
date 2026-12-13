@@ -68,7 +68,7 @@ python verdict_eval.py                       # 38 gold findings, verify each
 
 The gold set has two classes: **keep** (a real planted defect the verifier should confirm) and **refute** (a fabricated finding citing real, *clean* code — a parameterized query mislabeled SQLi, a constant mislabeled a secret — the verifier should kill). A keep that gets refuted is a **false negative**, the dangerous direction for a security tool; a refute that gets confirmed is noise the verify missed. Keeps are tiered `core` (clear-cut, untrusted-input-to-sink) vs `debatable` (real but off-axis — float-money, static IV, TOCTOU); only `core` is the headline.
 
-## The result, and what it exposes (two identical runs, `claude-sonnet-4.6`)
+## The result, and what it exposes (two identical runs, `claude-sonnet-4-6`)
 
 | axis | result |
 |---|---|
