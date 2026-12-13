@@ -410,7 +410,8 @@ def test_changed_files_keeps_names_git_would_quote(tmp_path):
     assert sorted(va.changed_files(str(repo), "HEAD~1", "go")) == sorted(names)
 
 
-@pytest.mark.parametrize("name", [CJK + ".py", "a\n## Fake section\n.py"])
+@pytest.mark.parametrize("name", [CJK + ".py", "a\n## Fake section\n.py",
+                                  "a" + chr(0x2028) + "## Fake section" + chr(0x1b) + "[2K.py"])
 def test_diff_mode_audits_a_changed_file_git_would_quote(tmp_path, monkeypatch, name):
     # end to end: this used to report "no python source files in scope" and pass the gate.
     repo = _repo_with_change(tmp_path, [name], body="import os\n\ndef handler(req):\n    os.system(req)\n")
@@ -419,7 +420,8 @@ def test_diff_mode_audits_a_changed_file_git_would_quote(tmp_path, monkeypatch, 
                             "--diff", "HEAD~1")
     assert "source files in scope" not in md
     assert (summary["audit_total"], summary["raised"], summary["refuted"]) == (1, 1, 1)
-    assert va._md(name) in md and "\n## Fake section" not in md
+    assert va._md(name) in md and chr(0x1b) not in md
+    assert not [ln for ln in md.splitlines() if ln.startswith("## Fake")]
 
 
 def test_render_escapes_scope_entries():
@@ -427,3 +429,82 @@ def test_render_escapes_scope_entries():
     md = va.render(["ok.go", "a\n## Fake section\n<details>.go"], [], [], [], [], 0, 0)
     assert "- **scope:** ok.go, " in md
     assert "\n## Fake section" not in md and "<details>" not in md
+
+
+# ── untrusted text gets ONE line of output: no forged lines, no terminal control ──
+SPLITLINES_BREAKS = [chr(c) for c in (0x0a, 0x0d, 0x0b, 0x0c, 0x1c, 0x1d, 0x1e, 0x85, 0x2028, 0x2029)]
+TERMINAL_CONTROLS = [chr(c) for c in (0x00, 0x07, 0x08, 0x1b, 0x7f, 0x9b)]
+FORGED = "\n::error::forged\n"     # on a line of its own, a CI log reader takes this for a workflow command
+
+
+def _evil_report(evil):
+    f = {"file": evil, "line": evil, "type": evil, "attack": evil,
+         "verdict": {"real": True, "severity": evil, "reason": evil}}
+    return va.render([evil], [f], [f], [f], [f], 0, 0, unread=[evil])
+
+
+@pytest.mark.parametrize("brk", SPLITLINES_BREAKS)
+def test_report_untrusted_text_cannot_start_a_line(brk):
+    # str.splitlines() — and plenty of viewers — break on more than \n: VT, FF, NEL, U+2028 … A file
+    # name or scanner string holding one must not get a report line of its own.
+    md = _evil_report(f"a{brk}## Forged heading{brk}> forged banner")
+    assert len(md.splitlines()) == len(_evil_report("a ## Forged heading > forged banner").splitlines())
+    assert not [ln for ln in md.splitlines() if ln.startswith(("## Forged", "> forged"))]
+
+
+@pytest.mark.parametrize("ctl", TERMINAL_CONTROLS)
+def test_report_drops_terminal_control_characters(ctl):
+    # ESC [2A ESC [2K (cursor up, erase line) in a file name would wipe the SCAN INCOMPLETE banner
+    # for anyone reading the report in a terminal or a CI log.
+    assert ctl not in _evil_report(f"a{ctl}[2A{ctl}[2Kb")
+
+
+def test_plain_keeps_ordinary_text():
+    assert va._plain("pkg/a b\tc.go") == "pkg/a b\tc.go"        # spaces and tabs are left alone
+    assert va._plain(CJK + ".go") == CJK + ".go"
+    assert va._plain(None) == ""
+
+
+def test_plain_blanks_exactly_the_control_characters():
+    # the whole set, not a sample: every control character (category Cc) except tab, plus the two
+    # Unicode line / paragraph separators. Anything else is ordinary text and passes through.
+    expected = set(range(0x00, 0x09)) | set(range(0x0a, 0x20)) | set(range(0x7f, 0xa0)) | {0x2028, 0x2029}
+    assert set(map(ord, va._CTL.findall("".join(map(chr, range(0x110000)))))) == expected
+    assert all(va._plain(chr(c)) == " " for c in expected)
+
+
+def _only_warn_lines(err):
+    return bool(err) and all(ln.startswith("[warn] ") for ln in err.splitlines())
+
+
+def test_stderr_unread_file_warnings_stay_on_one_line(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(va, "MAX_FILE_BYTES", 200)
+    big = "big" + FORGED + ".go"
+    (tmp_path / big).write_text("package a\n// " + "A" * 300 + "\n")
+    _, _, _, unread = va.run_audit(None, str(tmp_path), [big, "gone" + FORGED + ".go"], "m")
+    assert len(unread) == 2
+    err = capsys.readouterr().err
+    assert "forged" in err and _only_warn_lines(err)
+
+
+def test_stderr_cannot_locate_warning_stays_on_one_line(tmp_path, capsys):
+    f = {"file": "nope" + FORGED + ".go", "line": "7" + FORGED, "type": "t", "attack": "a"}
+    assert va.verify_one(None, str(tmp_path), f, "m")["verdict"] == {}
+    err = capsys.readouterr().err
+    assert "forged" in err and _only_warn_lines(err)
+
+
+def test_stderr_cannot_locate_warning_still_says_when_the_line_is_missing(tmp_path, capsys):
+    # a model that returned no "line" at all: the warning keeps saying so ("…:None")
+    va.verify_one(None, str(tmp_path), {"file": "handlers/nope.go", "type": "t", "attack": "a"}, "m")
+    assert "cannot locate handlers/nope.go:None " in capsys.readouterr().err
+
+
+def test_stderr_deadcode_failure_warning_stays_on_one_line(tmp_path, monkeypatch, capsys):
+    # a repo that does not build: deadcode's stderr quotes file names and source text from it
+    monkeypatch.setattr(va, "_deadcode_bin", lambda: "deadcode")
+    monkeypatch.setattr(va.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(
+        a, 1, stdout="", stderr="./a" + FORGED + "b.go:1:1: syntax error"))
+    assert va.load_deadcode(str(tmp_path)) is None
+    err = capsys.readouterr().err
+    assert "forged" in err and _only_warn_lines(err)
